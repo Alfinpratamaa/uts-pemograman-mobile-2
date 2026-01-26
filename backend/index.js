@@ -12,7 +12,7 @@ const { v4: uuidv4 } = require("uuid");
 const crypto = require("crypto");
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 5000;
 const JWT_SECRET = process.env.JWT_SECRET || "shopking_secret_key_2024";
 
 // Middleware
