@@ -47,8 +47,30 @@ class CartController extends GetxController {
     cartItems.refresh();
   }
 
-  void removeFromCart(Product item) {
-    cartItems.removeWhere((cartItem) => cartItem.product.id == item.id);
+  void toggleSelect(CartItemModel item) {
+    item.selected = !item.selected;
+    cartItems.refresh();
+  }
+
+  void selectAll(bool value) {
+    for (var item in cartItems) {
+      item.selected = value;
+    }
+    cartItems.refresh();
+  }
+
+  void clearCart() {
+    cartItems.clear();
+    cartItems.refresh();
+  }
+
+  void removeFromCart(Product product) {
+    cartItems.removeWhere((cartItem) => cartItem.product.id == product.id);
+    cartItems.refresh();
+  }
+
+  void removeItem(CartItemModel item) {
+    cartItems.remove(item);
     cartItems.refresh();
   }
 
