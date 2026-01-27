@@ -3,7 +3,8 @@ const express = require("express");
 const cors = require("cors");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
-const Database = require("better-sqlite3");
+console.log("Loading sqlite3...");
+const sqlite3 = require("sqlite3").verbose();
 const midtransClient = require("midtrans-client");
 const sgMail = require("@sendgrid/mail");
 const { S3Client, PutObjectCommand } = require("@aws-sdk/client-s3");
@@ -46,219 +47,296 @@ const upload = multer({
 });
 
 // ============ DATABASE SETUP ============
-const db = new Database("shopking.db");
+const db = new sqlite3.Database("shopking.db", (err) => {
+  if (err) {
+    console.error("Database initialization error:", err.message);
+  } else {
+    console.log("Connected to the SQLite database.");
+  }
+});
 
-// Create tables
-db.exec(`
-  CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    email TEXT UNIQUE NOT NULL,
-    password TEXT NOT NULL,
-    full_name TEXT,
-    role TEXT DEFAULT 'user',
-    email_verified INTEGER DEFAULT 0,
-    verification_token TEXT,
-    reset_token TEXT,
-    reset_token_expires DATETIME,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-  );
+// Helper functions for async/await
+const dbRun = (sql, params = []) => {
+  return new Promise((resolve, reject) => {
+    db.run(sql, params, function (err) {
+      if (err) reject(err);
+      else resolve({ lastID: this.lastID, changes: this.changes });
+    });
+  });
+};
 
-  CREATE TABLE IF NOT EXISTS categories (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE
-  );
+const dbGet = (sql, params = []) => {
+  return new Promise((resolve, reject) => {
+    db.get(sql, params, (err, row) => {
+      if (err) reject(err);
+      else resolve(row);
+    });
+  });
+};
 
-  CREATE TABLE IF NOT EXISTS products (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    title TEXT NOT NULL,
-    description TEXT,
-    price REAL NOT NULL,
-    image_url TEXT,
-    category_id INTEGER REFERENCES categories(id),
-    stock INTEGER DEFAULT 0,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-  );
+const dbAll = (sql, params = []) => {
+  return new Promise((resolve, reject) => {
+    db.all(sql, params, (err, rows) => {
+      if (err) reject(err);
+      else resolve(rows);
+    });
+  });
+};
 
-  CREATE TABLE IF NOT EXISTS wishlists (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER REFERENCES users(id),
-    product_id INTEGER REFERENCES products(id),
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(user_id, product_id)
-  );
+const dbExec = (sql) => {
+  return new Promise((resolve, reject) => {
+    db.exec(sql, (err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+};
 
-  CREATE TABLE IF NOT EXISTS orders (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER REFERENCES users(id),
-    total_amount REAL NOT NULL,
-    status TEXT DEFAULT 'pending',
-    payment_status TEXT DEFAULT 'unpaid',
-    payment_token TEXT,
-    payment_url TEXT,
-    midtrans_order_id TEXT,
-    shipping_address TEXT,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-  );
+// Initialize Database
+db.serialize(() => {
+  // Create tables using exec for multiple statements
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      email TEXT UNIQUE NOT NULL,
+      password TEXT NOT NULL,
+      full_name TEXT,
+      role TEXT DEFAULT 'user',
+      email_verified INTEGER DEFAULT 0,
+      verification_token TEXT,
+      reset_token TEXT,
+      reset_token_expires DATETIME,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
 
-  CREATE TABLE IF NOT EXISTS order_items (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    order_id INTEGER REFERENCES orders(id),
-    product_id INTEGER REFERENCES products(id),
-    quantity INTEGER NOT NULL,
-    price REAL NOT NULL
-  );
-`);
+    CREATE TABLE IF NOT EXISTS categories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE
+    );
 
-// Add new columns if they don't exist
-try {
-  db.exec(`ALTER TABLE users ADD COLUMN email_verified INTEGER DEFAULT 0`);
-} catch (e) {}
-try {
-  db.exec(`ALTER TABLE users ADD COLUMN verification_token TEXT`);
-} catch (e) {}
-try {
-  db.exec(`ALTER TABLE users ADD COLUMN reset_token TEXT`);
-} catch (e) {}
-try {
-  db.exec(`ALTER TABLE users ADD COLUMN reset_token_expires DATETIME`);
-} catch (e) {}
-try {
-  db.exec(`ALTER TABLE orders ADD COLUMN payment_status TEXT DEFAULT 'unpaid'`);
-} catch (e) {}
-try {
-  db.exec(`ALTER TABLE orders ADD COLUMN payment_token TEXT`);
-} catch (e) {}
-try {
-  db.exec(`ALTER TABLE orders ADD COLUMN payment_url TEXT`);
-} catch (e) {}
-try {
-  db.exec(`ALTER TABLE orders ADD COLUMN midtrans_order_id TEXT`);
-} catch (e) {}
+    CREATE TABLE IF NOT EXISTS products (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      description TEXT,
+      price REAL NOT NULL,
+      image_url TEXT,
+      category_id INTEGER REFERENCES categories(id),
+      stock INTEGER DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
 
-// Seed default categories if empty
-const categoryCount = db
-  .prepare("SELECT COUNT(*) as count FROM categories")
-  .get();
-if (categoryCount.count === 0) {
-  const insertCategory = db.prepare("INSERT INTO categories (name) VALUES (?)");
-  ["Electronics", "Clothing", "Books", "Home & Garden", "Sports"].forEach(
-    (cat) => {
-      insertCategory.run(cat);
-    },
-  );
-  console.log("✓ Default categories seeded");
-}
+    CREATE TABLE IF NOT EXISTS wishlists (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER REFERENCES users(id),
+      product_id INTEGER REFERENCES products(id),
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(user_id, product_id)
+    );
 
-// Seed users if empty
-const userCount = db.prepare("SELECT COUNT(*) as count FROM users").get();
-if (userCount.count === 0) {
-  const hashedPassword = bcrypt.hashSync("admin123", 10);
-  db.prepare(
-    "INSERT INTO users (email, password, full_name, role, email_verified) VALUES (?, ?, ?, ?, ?)",
-  ).run("admin@shopking.com", hashedPassword, "Admin", "admin", 1);
-  console.log("✓ Admin user created (admin@shopking.com / admin123)");
+    CREATE TABLE IF NOT EXISTS orders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER REFERENCES users(id),
+      total_amount REAL NOT NULL,
+      status TEXT DEFAULT 'pending',
+      payment_status TEXT DEFAULT 'unpaid',
+      payment_token TEXT,
+      payment_url TEXT,
+      midtrans_order_id TEXT,
+      shipping_address TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
 
-  const customerPassword = bcrypt.hashSync("customer123", 10);
-  db.prepare(
-    "INSERT INTO users (email, password, full_name, role, email_verified) VALUES (?, ?, ?, ?, ?)",
-  ).run("customer@shopking.com", customerPassword, "Customer", "user", 1);
-  console.log("✓ Customer user created (customer@shopking.com / customer123)");
-}
-
-// Seed sample products if empty
-const productCount = db.prepare("SELECT COUNT(*) as count FROM products").get();
-if (productCount.count === 0) {
-  const insertProduct = db.prepare(`
-    INSERT INTO products (title, description, price, image_url, category_id, stock) 
-    VALUES (?, ?, ?, ?, ?, ?)
+    CREATE TABLE IF NOT EXISTS order_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_id INTEGER REFERENCES orders(id),
+      product_id INTEGER REFERENCES products(id),
+      quantity INTEGER NOT NULL,
+      price REAL NOT NULL
+    );
   `);
+});
 
-  const sampleProducts = [
-    [
-      "iPhone 15 Pro",
-      "Latest Apple smartphone with A17 chip",
-      999.99,
-      "https://picsum.photos/seed/iphone/400/400",
-      1,
-      50,
-    ],
-    [
-      "Samsung Galaxy S24",
-      "Flagship Android phone with AI features",
-      899.99,
-      "https://picsum.photos/seed/samsung/400/400",
-      1,
-      45,
-    ],
-    [
-      "MacBook Pro M3",
-      "Powerful laptop for professionals",
-      1999.99,
-      "https://picsum.photos/seed/macbook/400/400",
-      1,
-      30,
-    ],
-    [
-      "Nike Air Max",
-      "Comfortable running shoes",
-      129.99,
-      "https://picsum.photos/seed/nike/400/400",
-      2,
-      100,
-    ],
-    [
-      "Adidas Ultraboost",
-      "Premium sports footwear",
-      149.99,
-      "https://picsum.photos/seed/adidas/400/400",
-      2,
-      80,
-    ],
-    [
-      "Levi's Jeans",
-      "Classic denim jeans",
-      79.99,
-      "https://picsum.photos/seed/levis/400/400",
-      2,
-      120,
-    ],
-    [
-      "JavaScript: The Good Parts",
-      "Essential JS book by Douglas Crockford",
-      29.99,
-      "https://picsum.photos/seed/jsbook/400/400",
-      3,
-      200,
-    ],
-    [
-      "Clean Code",
-      "A handbook of agile software craftsmanship",
-      39.99,
-      "https://picsum.photos/seed/cleancode/400/400",
-      3,
-      150,
-    ],
-    [
-      "Smart LED Lamp",
-      "WiFi enabled desk lamp",
-      49.99,
-      "https://picsum.photos/seed/lamp/400/400",
-      4,
-      75,
-    ],
-    [
-      "Yoga Mat",
-      "Non-slip exercise mat",
-      34.99,
-      "https://picsum.photos/seed/yogamat/400/400",
-      5,
-      90,
-    ],
-  ];
+const initializeData = async () => {
+  // Add new columns if they don't exist
+  try {
+    await dbExec(
+      `ALTER TABLE users ADD COLUMN email_verified INTEGER DEFAULT 0`,
+    );
+  } catch (e) {}
+  try {
+    await dbExec(`ALTER TABLE users ADD COLUMN verification_token TEXT`);
+  } catch (e) {}
+  try {
+    await dbExec(`ALTER TABLE users ADD COLUMN reset_token TEXT`);
+  } catch (e) {}
+  try {
+    await dbExec(`ALTER TABLE users ADD COLUMN reset_token_expires DATETIME`);
+  } catch (e) {}
+  try {
+    await dbExec(
+      `ALTER TABLE orders ADD COLUMN payment_status TEXT DEFAULT 'unpaid'`,
+    );
+  } catch (e) {}
+  try {
+    await dbExec(`ALTER TABLE orders ADD COLUMN payment_token TEXT`);
+  } catch (e) {}
+  try {
+    await dbExec(`ALTER TABLE orders ADD COLUMN payment_url TEXT`);
+  } catch (e) {}
+  try {
+    await dbExec(`ALTER TABLE orders ADD COLUMN midtrans_order_id TEXT`);
+  } catch (e) {}
 
-  sampleProducts.forEach((p) => insertProduct.run(...p));
-  console.log("✓ Sample products seeded");
-}
+  // Seed default categories if empty
+  try {
+    const categoryCount = await dbGet(
+      "SELECT COUNT(*) as count FROM categories",
+    );
+    if (categoryCount.count === 0) {
+      const categories = [
+        "Electronics",
+        "Clothing",
+        "Books",
+        "Home & Garden",
+        "Sports",
+      ];
+      for (const cat of categories) {
+        await dbRun("INSERT INTO categories (name) VALUES (?)", [cat]);
+      }
+      console.log("✓ Default categories seeded");
+    }
+  } catch (e) {
+    console.error("Error seeding categories:", e);
+  }
+
+  // Seed users if empty
+  try {
+    const userCount = await dbGet("SELECT COUNT(*) as count FROM users");
+    if (userCount.count === 0) {
+      const hashedPassword = bcrypt.hashSync("admin123", 10);
+      await dbRun(
+        "INSERT INTO users (email, password, full_name, role, email_verified) VALUES (?, ?, ?, ?, ?)",
+        ["admin@shopking.com", hashedPassword, "Admin", "admin", 1],
+      );
+      console.log("✓ Admin user created (admin@shopking.com / admin123)");
+
+      const customerPassword = bcrypt.hashSync("customer123", 10);
+      await dbRun(
+        "INSERT INTO users (email, password, full_name, role, email_verified) VALUES (?, ?, ?, ?, ?)",
+        ["customer@shopking.com", customerPassword, "Customer", "user", 1],
+      );
+      console.log(
+        "✓ Customer user created (customer@shopking.com / customer123)",
+      );
+    }
+  } catch (e) {
+    console.error("Error seeding users:", e);
+  }
+
+  // Seed sample products if empty
+  try {
+    const productCount = await dbGet("SELECT COUNT(*) as count FROM products");
+    if (productCount.count === 0) {
+      const sampleProducts = [
+        [
+          "iPhone 15 Pro",
+          "Latest Apple smartphone with A17 chip",
+          999.99,
+          "https://picsum.photos/seed/iphone/400/400",
+          1,
+          50,
+        ],
+        [
+          "Samsung Galaxy S24",
+          "Flagship Android phone with AI features",
+          899.99,
+          "https://picsum.photos/seed/samsung/400/400",
+          1,
+          45,
+        ],
+        [
+          "MacBook Pro M3",
+          "Powerful laptop for professionals",
+          1999.99,
+          "https://picsum.photos/seed/macbook/400/400",
+          1,
+          30,
+        ],
+        [
+          "Nike Air Max",
+          "Comfortable running shoes",
+          129.99,
+          "https://picsum.photos/seed/nike/400/400",
+          2,
+          100,
+        ],
+        [
+          "Adidas Ultraboost",
+          "Premium sports footwear",
+          149.99,
+          "https://picsum.photos/seed/adidas/400/400",
+          2,
+          80,
+        ],
+        [
+          "Levi's Jeans",
+          "Classic denim jeans",
+          79.99,
+          "https://picsum.photos/seed/levis/400/400",
+          2,
+          120,
+        ],
+        [
+          "JavaScript: The Good Parts",
+          "Essential JS book by Douglas Crockford",
+          29.99,
+          "https://picsum.photos/seed/jsbook/400/400",
+          3,
+          200,
+        ],
+        [
+          "Clean Code",
+          "A handbook of agile software craftsmanship",
+          39.99,
+          "https://picsum.photos/seed/cleancode/400/400",
+          3,
+          150,
+        ],
+        [
+          "Smart LED Lamp",
+          "WiFi enabled desk lamp",
+          49.99,
+          "https://picsum.photos/seed/lamp/400/400",
+          4,
+          75,
+        ],
+        [
+          "Yoga Mat",
+          "Non-slip exercise mat",
+          34.99,
+          "https://picsum.photos/seed/yogamat/400/400",
+          5,
+          90,
+        ],
+      ];
+
+      for (const p of sampleProducts) {
+        await dbRun(
+          `
+          INSERT INTO products (title, description, price, image_url, category_id, stock) 
+          VALUES (?, ?, ?, ?, ?, ?)
+        `,
+          p,
+        );
+      }
+      console.log("✓ Sample products seeded");
+    }
+  } catch (e) {
+    console.error("Error seeding products:", e);
+  }
+};
+
+initializeData();
 
 // ============ HELPER FUNCTIONS ============
 async function sendEmail(to, subject, html) {
@@ -309,9 +387,9 @@ app.post("/api/auth/register", async (req, res) => {
       return res.status(400).json({ error: "Email and password required" });
     }
 
-    const existing = db
-      .prepare("SELECT id FROM users WHERE email = ?")
-      .get(email);
+    const existing = await dbGet("SELECT id FROM users WHERE email = ?", [
+      email,
+    ]);
     if (existing) {
       return res.status(400).json({ error: "Email already registered" });
     }
@@ -319,11 +397,10 @@ app.post("/api/auth/register", async (req, res) => {
     const hashedPassword = bcrypt.hashSync(password, 10);
     const verificationToken = crypto.randomBytes(32).toString("hex");
 
-    const result = db
-      .prepare(
-        "INSERT INTO users (email, password, full_name, verification_token) VALUES (?, ?, ?, ?)",
-      )
-      .run(email, hashedPassword, full_name || "", verificationToken);
+    const result = await dbRun(
+      "INSERT INTO users (email, password, full_name, verification_token) VALUES (?, ?, ?, ?)",
+      [email, hashedPassword, full_name || "", verificationToken],
+    );
 
     // Send verification email
     const verifyUrl = `${process.env.APP_URL || "http://localhost:3000"}/api/auth/verify-email/${verificationToken}`;
@@ -339,11 +416,10 @@ app.post("/api/auth/register", async (req, res) => {
       `,
     );
 
-    const user = db
-      .prepare(
-        "SELECT id, email, full_name, role, email_verified FROM users WHERE id = ?",
-      )
-      .get(result.lastInsertRowid);
+    const user = await dbGet(
+      "SELECT id, email, full_name, role, email_verified FROM users WHERE id = ?",
+      [result.lastID],
+    );
     const token = jwt.sign(
       { id: user.id, email: user.email, role: user.role },
       JWT_SECRET,
@@ -361,12 +437,13 @@ app.post("/api/auth/register", async (req, res) => {
   }
 });
 
-app.get("/api/auth/verify-email/:token", (req, res) => {
+app.get("/api/auth/verify-email/:token", async (req, res) => {
   try {
     const { token } = req.params;
-    const user = db
-      .prepare("SELECT id FROM users WHERE verification_token = ?")
-      .get(token);
+    const user = await dbGet(
+      "SELECT id FROM users WHERE verification_token = ?",
+      [token],
+    );
 
     if (!user) {
       return res
@@ -374,9 +451,10 @@ app.get("/api/auth/verify-email/:token", (req, res) => {
         .send("<h2>Invalid or expired verification link</h2>");
     }
 
-    db.prepare(
+    await dbRun(
       "UPDATE users SET email_verified = 1, verification_token = NULL WHERE id = ?",
-    ).run(user.id);
+      [user.id],
+    );
 
     res.send(`
       <html>
@@ -394,9 +472,9 @@ app.get("/api/auth/verify-email/:token", (req, res) => {
 app.post("/api/auth/forgot-password", async (req, res) => {
   try {
     const { email } = req.body;
-    const user = db
-      .prepare("SELECT id, email FROM users WHERE email = ?")
-      .get(email);
+    const user = await dbGet("SELECT id, email FROM users WHERE email = ?", [
+      email,
+    ]);
 
     if (!user) {
       return res.json({ message: "If email exists, reset link will be sent" });
@@ -405,9 +483,10 @@ app.post("/api/auth/forgot-password", async (req, res) => {
     const resetToken = crypto.randomBytes(32).toString("hex");
     const expires = new Date(Date.now() + 3600000).toISOString(); // 1 hour
 
-    db.prepare(
+    await dbRun(
       "UPDATE users SET reset_token = ?, reset_token_expires = ? WHERE id = ?",
-    ).run(resetToken, expires, user.id);
+      [resetToken, expires, user.id],
+    );
 
     const resetUrl = `${process.env.FRONTEND_URL || "http://localhost:3000"}/reset-password/${resetToken}`;
     await sendEmail(
@@ -429,23 +508,23 @@ app.post("/api/auth/forgot-password", async (req, res) => {
   }
 });
 
-app.post("/api/auth/reset-password", (req, res) => {
+app.post("/api/auth/reset-password", async (req, res) => {
   try {
     const { token, password } = req.body;
-    const user = db
-      .prepare(
-        "SELECT id FROM users WHERE reset_token = ? AND reset_token_expires > datetime('now')",
-      )
-      .get(token);
+    const user = await dbGet(
+      "SELECT id FROM users WHERE reset_token = ? AND reset_token_expires > datetime('now')",
+      [token],
+    );
 
     if (!user) {
       return res.status(400).json({ error: "Invalid or expired reset token" });
     }
 
     const hashedPassword = bcrypt.hashSync(password, 10);
-    db.prepare(
+    await dbRun(
       "UPDATE users SET password = ?, reset_token = NULL, reset_token_expires = NULL WHERE id = ?",
-    ).run(hashedPassword, user.id);
+      [hashedPassword, user.id],
+    );
 
     res.json({ message: "Password reset successful" });
   } catch (error) {
@@ -453,11 +532,11 @@ app.post("/api/auth/reset-password", (req, res) => {
   }
 });
 
-app.post("/api/auth/login", (req, res) => {
+app.post("/api/auth/login", async (req, res) => {
   try {
     const { email, password } = req.body;
 
-    const user = db.prepare("SELECT * FROM users WHERE email = ?").get(email);
+    const user = await dbGet("SELECT * FROM users WHERE email = ?", [email]);
     if (!user) {
       return res.status(401).json({ error: "Invalid email or password" });
     }
@@ -490,19 +569,17 @@ app.post("/api/auth/login", (req, res) => {
 
 app.post("/api/auth/resend-verification", authMiddleware, async (req, res) => {
   try {
-    const user = db
-      .prepare("SELECT * FROM users WHERE id = ?")
-      .get(req.user.id);
+    const user = await dbGet("SELECT * FROM users WHERE id = ?", [req.user.id]);
 
     if (user.email_verified) {
       return res.json({ message: "Email already verified" });
     }
 
     const verificationToken = crypto.randomBytes(32).toString("hex");
-    db.prepare("UPDATE users SET verification_token = ? WHERE id = ?").run(
+    await dbRun("UPDATE users SET verification_token = ? WHERE id = ?", [
       verificationToken,
       user.id,
-    );
+    ]);
 
     const verifyUrl = `${process.env.APP_URL || "http://localhost:3000"}/api/auth/verify-email/${verificationToken}`;
     await sendEmail(
@@ -521,13 +598,12 @@ app.post("/api/auth/resend-verification", authMiddleware, async (req, res) => {
   }
 });
 
-app.get("/api/auth/profile", authMiddleware, (req, res) => {
+app.get("/api/auth/profile", authMiddleware, async (req, res) => {
   try {
-    const user = db
-      .prepare(
-        "SELECT id, email, full_name, role, email_verified, created_at FROM users WHERE id = ?",
-      )
-      .get(req.user.id);
+    const user = await dbGet(
+      "SELECT id, email, full_name, role, email_verified, created_at FROM users WHERE id = ?",
+      [req.user.id],
+    );
     if (!user) {
       return res.status(404).json({ error: "User not found" });
     }
@@ -538,59 +614,67 @@ app.get("/api/auth/profile", authMiddleware, (req, res) => {
 });
 
 // ============ CATEGORIES ROUTES ============
-app.get("/api/categories", (req, res) => {
+app.get("/api/categories", async (req, res) => {
   try {
-    const categories = db
-      .prepare("SELECT * FROM categories ORDER BY name")
-      .all();
+    const categories = await dbAll("SELECT * FROM categories ORDER BY name");
     res.json(categories);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-app.post("/api/categories", authMiddleware, adminMiddleware, (req, res) => {
-  try {
-    const { name } = req.body;
-    if (!name) {
-      return res.status(400).json({ error: "Category name required" });
+app.post(
+  "/api/categories",
+  authMiddleware,
+  adminMiddleware,
+  async (req, res) => {
+    try {
+      const { name } = req.body;
+      if (!name) {
+        return res.status(400).json({ error: "Category name required" });
+      }
+
+      const result = await dbRun("INSERT INTO categories (name) VALUES (?)", [
+        name,
+      ]);
+      const category = await dbGet("SELECT * FROM categories WHERE id = ?", [
+        result.lastID,
+      ]);
+      res.status(201).json(category);
+    } catch (error) {
+      res.status(500).json({ error: error.message });
     }
+  },
+);
 
-    const result = db
-      .prepare("INSERT INTO categories (name) VALUES (?)")
-      .run(name);
-    const category = db
-      .prepare("SELECT * FROM categories WHERE id = ?")
-      .get(result.lastInsertRowid);
-    res.status(201).json(category);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.put("/api/categories/:id", authMiddleware, adminMiddleware, (req, res) => {
-  try {
-    const { name } = req.body;
-    db.prepare("UPDATE categories SET name = ? WHERE id = ?").run(
-      name,
-      req.params.id,
-    );
-    const category = db
-      .prepare("SELECT * FROM categories WHERE id = ?")
-      .get(req.params.id);
-    res.json(category);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
+app.put(
+  "/api/categories/:id",
+  authMiddleware,
+  adminMiddleware,
+  async (req, res) => {
+    try {
+      const { name } = req.body;
+      await dbRun("UPDATE categories SET name = ? WHERE id = ?", [
+        name,
+        req.params.id,
+      ]);
+      const category = await dbGet("SELECT * FROM categories WHERE id = ?", [
+        req.params.id,
+      ]);
+      res.json(category);
+    } catch (error) {
+      res.status(500).json({ error: error.message });
+    }
+  },
+);
 
 app.delete(
   "/api/categories/:id",
   authMiddleware,
   adminMiddleware,
-  (req, res) => {
+  async (req, res) => {
     try {
-      db.prepare("DELETE FROM categories WHERE id = ?").run(req.params.id);
+      await dbRun("DELETE FROM categories WHERE id = ?", [req.params.id]);
       res.json({ message: "Category deleted" });
     } catch (error) {
       console.error("Delete category error:", error);
@@ -600,7 +684,7 @@ app.delete(
 );
 
 // ============ PRODUCTS ROUTES ============
-app.get("/api/products", (req, res) => {
+app.get("/api/products", async (req, res) => {
   try {
     const { category_id, search } = req.query;
     let query = `
@@ -623,25 +707,24 @@ app.get("/api/products", (req, res) => {
 
     query += " ORDER BY p.created_at DESC";
 
-    const products = db.prepare(query).all(...params);
+    const products = await dbAll(query, params);
     res.json(products);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-app.get("/api/products/:id", (req, res) => {
+app.get("/api/products/:id", async (req, res) => {
   try {
-    const product = db
-      .prepare(
-        `
+    const product = await dbGet(
+      `
       SELECT p.*, c.name as category_name 
       FROM products p 
       LEFT JOIN categories c ON p.category_id = c.id 
       WHERE p.id = ?
     `,
-      )
-      .get(req.params.id);
+      [req.params.id],
+    );
 
     if (!product) {
       return res.status(404).json({ error: "Product not found" });
@@ -652,7 +735,7 @@ app.get("/api/products/:id", (req, res) => {
   }
 });
 
-app.post("/api/products", authMiddleware, adminMiddleware, (req, res) => {
+app.post("/api/products", authMiddleware, adminMiddleware, async (req, res) => {
   try {
     const { title, description, price, image_url, category_id, stock } =
       req.body;
@@ -661,70 +744,80 @@ app.post("/api/products", authMiddleware, adminMiddleware, (req, res) => {
       return res.status(400).json({ error: "Title and price required" });
     }
 
-    const result = db
-      .prepare(
-        `
+    const result = await dbRun(
+      `
       INSERT INTO products (title, description, price, image_url, category_id, stock) 
       VALUES (?, ?, ?, ?, ?, ?)
     `,
-      )
-      .run(
+      [
         title,
         description || "",
         price,
         image_url || "",
         category_id || null,
         stock || 0,
-      );
+      ],
+    );
 
-    const product = db
-      .prepare("SELECT * FROM products WHERE id = ?")
-      .get(result.lastInsertRowid);
+    const product = await dbGet("SELECT * FROM products WHERE id = ?", [
+      result.lastID,
+    ]);
     res.status(201).json(product);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-app.put("/api/products/:id", authMiddleware, adminMiddleware, (req, res) => {
-  try {
-    const { title, description, price, image_url, category_id, stock } =
-      req.body;
+app.put(
+  "/api/products/:id",
+  authMiddleware,
+  adminMiddleware,
+  async (req, res) => {
+    try {
+      const { title, description, price, image_url, category_id, stock } =
+        req.body;
 
-    db.prepare(
-      `
+      await dbRun(
+        `
       UPDATE products 
       SET title = ?, description = ?, price = ?, image_url = ?, category_id = ?, stock = ?
       WHERE id = ?
     `,
-    ).run(
-      title,
-      description,
-      price,
-      image_url,
-      category_id,
-      stock,
-      req.params.id,
-    );
+        [
+          title,
+          description,
+          price,
+          image_url,
+          category_id,
+          stock,
+          req.params.id,
+        ],
+      );
 
-    const product = db
-      .prepare("SELECT * FROM products WHERE id = ?")
-      .get(req.params.id);
-    res.json(product);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
+      const product = await dbGet("SELECT * FROM products WHERE id = ?", [
+        req.params.id,
+      ]);
+      res.json(product);
+    } catch (error) {
+      res.status(500).json({ error: error.message });
+    }
+  },
+);
 
-app.delete("/api/products/:id", authMiddleware, adminMiddleware, (req, res) => {
-  try {
-    db.prepare("DELETE FROM products WHERE id = ?").run(req.params.id);
-    res.json({ message: "Product deleted" });
-  } catch (error) {
-    console.error("Delete product error:", error);
-    res.status(500).json({ error: error.message });
-  }
-});
+app.delete(
+  "/api/products/:id",
+  authMiddleware,
+  adminMiddleware,
+  async (req, res) => {
+    try {
+      await dbRun("DELETE FROM products WHERE id = ?", [req.params.id]);
+      res.json({ message: "Product deleted" });
+    } catch (error) {
+      console.error("Delete product error:", error);
+      res.status(500).json({ error: error.message });
+    }
+  },
+);
 
 // ============ IMAGE UPLOAD ROUTE ============
 app.post(
@@ -761,69 +854,71 @@ app.post(
 );
 
 // ============ WISHLIST ROUTES ============
-app.get("/api/wishlist", authMiddleware, (req, res) => {
+app.get("/api/wishlist", authMiddleware, async (req, res) => {
   try {
-    const wishlist = db
-      .prepare(
-        `
+    const wishlist = await dbAll(
+      `
       SELECT w.id, w.created_at, p.* 
       FROM wishlists w 
       JOIN products p ON w.product_id = p.id 
       WHERE w.user_id = ?
       ORDER BY w.created_at DESC
     `,
-      )
-      .all(req.user.id);
+      [req.user.id],
+    );
     res.json(wishlist);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-app.post("/api/wishlist/:productId", authMiddleware, (req, res) => {
+app.post("/api/wishlist/:productId", authMiddleware, async (req, res) => {
   try {
     const productId = req.params.productId;
 
-    const product = db
-      .prepare("SELECT id FROM products WHERE id = ?")
-      .get(productId);
+    const product = await dbGet("SELECT id FROM products WHERE id = ?", [
+      productId,
+    ]);
     if (!product) {
       return res.status(404).json({ error: "Product not found" });
     }
 
-    const existing = db
-      .prepare("SELECT id FROM wishlists WHERE user_id = ? AND product_id = ?")
-      .get(req.user.id, productId);
+    const existing = await dbGet(
+      "SELECT id FROM wishlists WHERE user_id = ? AND product_id = ?",
+      [req.user.id, productId],
+    );
     if (existing) {
       return res.status(400).json({ error: "Product already in wishlist" });
     }
 
-    db.prepare("INSERT INTO wishlists (user_id, product_id) VALUES (?, ?)").run(
+    await dbRun("INSERT INTO wishlists (user_id, product_id) VALUES (?, ?)", [
       req.user.id,
       productId,
-    );
+    ]);
     res.status(201).json({ message: "Added to wishlist" });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-app.delete("/api/wishlist/:productId", authMiddleware, (req, res) => {
+app.delete("/api/wishlist/:productId", authMiddleware, async (req, res) => {
   try {
-    db.prepare(
-      "DELETE FROM wishlists WHERE user_id = ? AND product_id = ?",
-    ).run(req.user.id, req.params.productId);
+    await dbRun("DELETE FROM wishlists WHERE user_id = ? AND product_id = ?", [
+      req.user.id,
+      req.params.productId,
+    ]);
     res.json({ message: "Removed from wishlist" });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-app.get("/api/wishlist/check/:productId", authMiddleware, (req, res) => {
+app.get("/api/wishlist/check/:productId", authMiddleware, async (req, res) => {
   try {
-    const item = db
-      .prepare("SELECT id FROM wishlists WHERE user_id = ? AND product_id = ?")
-      .get(req.user.id, req.params.productId);
+    const item = await dbGet(
+      "SELECT id FROM wishlists WHERE user_id = ? AND product_id = ?",
+      [req.user.id, req.params.productId],
+    );
     res.json({ inWishlist: !!item });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -831,31 +926,31 @@ app.get("/api/wishlist/check/:productId", authMiddleware, (req, res) => {
 });
 
 // ============ ORDERS ROUTES ============
-app.get("/api/orders", authMiddleware, (req, res) => {
+app.get("/api/orders", authMiddleware, async (req, res) => {
   try {
-    const orders = db
-      .prepare(
-        `
+    const orders = await dbAll(
+      `
       SELECT * FROM orders 
       WHERE user_id = ? 
       ORDER BY created_at DESC
     `,
-      )
-      .all(req.user.id);
+      [req.user.id],
+    );
 
-    const ordersWithItems = orders.map((order) => {
-      const items = db
-        .prepare(
+    const ordersWithItems = await Promise.all(
+      orders.map(async (order) => {
+        const items = await dbAll(
           `
         SELECT oi.*, p.title, p.image_url 
         FROM order_items oi 
         JOIN products p ON oi.product_id = p.id 
         WHERE oi.order_id = ?
       `,
-        )
-        .all(order.id);
-      return { ...order, items };
-    });
+          [order.id],
+        );
+        return { ...order, items };
+      }),
+    );
 
     res.json(ordersWithItems);
   } catch (error) {
@@ -863,26 +958,26 @@ app.get("/api/orders", authMiddleware, (req, res) => {
   }
 });
 
-app.get("/api/orders/:id", authMiddleware, (req, res) => {
+app.get("/api/orders/:id", authMiddleware, async (req, res) => {
   try {
-    const order = db
-      .prepare("SELECT * FROM orders WHERE id = ? AND user_id = ?")
-      .get(req.params.id, req.user.id);
+    const order = await dbGet(
+      "SELECT * FROM orders WHERE id = ? AND user_id = ?",
+      [req.params.id, req.user.id],
+    );
 
     if (!order) {
       return res.status(404).json({ error: "Order not found" });
     }
 
-    const items = db
-      .prepare(
-        `
+    const items = await dbAll(
+      `
       SELECT oi.*, p.title, p.image_url, p.description 
       FROM order_items oi 
       JOIN products p ON oi.product_id = p.id 
       WHERE oi.order_id = ?
     `,
-      )
-      .all(order.id);
+      [order.id],
+    );
 
     res.json({ ...order, items });
   } catch (error) {
@@ -900,45 +995,54 @@ app.post("/api/orders", authMiddleware, async (req, res) => {
 
     // Calculate total
     let totalAmount = 0;
-    const validatedItems = items.map((item) => {
-      const product = db
-        .prepare("SELECT id, price, title FROM products WHERE id = ?")
-        .get(item.product_id);
+    const validatedItems = [];
+
+    // We must validate items sequentially or in parallel
+    for (const item of items) {
+      const product = await dbGet(
+        "SELECT id, price, title FROM products WHERE id = ?",
+        [item.product_id],
+      );
       if (!product) {
         throw new Error(`Product ${item.product_id} not found`);
       }
       const itemTotal = product.price * item.quantity;
       totalAmount += itemTotal;
-      return { ...item, price: product.price, title: product.title };
-    });
+      validatedItems.push({
+        ...item,
+        price: product.price,
+        title: product.title,
+      });
+    }
 
     // Create order
     const midtransOrderId = `SHOPKING-${Date.now()}-${req.user.id}`;
-    const orderResult = db
-      .prepare(
-        `
+    const orderResult = await dbRun(
+      `
       INSERT INTO orders (user_id, total_amount, shipping_address, midtrans_order_id) 
       VALUES (?, ?, ?, ?)
     `,
-      )
-      .run(req.user.id, totalAmount, shipping_address || "", midtransOrderId);
+      [req.user.id, totalAmount, shipping_address || "", midtransOrderId],
+    );
 
-    const orderId = orderResult.lastInsertRowid;
+    const orderId = orderResult.lastID;
 
     // Create order items
-    const insertItem = db.prepare(`
-      INSERT INTO order_items (order_id, product_id, quantity, price) 
-      VALUES (?, ?, ?, ?)
-    `);
-
-    validatedItems.forEach((item) => {
-      insertItem.run(orderId, item.product_id, item.quantity, item.price);
-    });
+    for (const item of validatedItems) {
+      await dbRun(
+        `
+        INSERT INTO order_items (order_id, product_id, quantity, price) 
+        VALUES (?, ?, ?, ?)
+        `,
+        [orderId, item.product_id, item.quantity, item.price],
+      );
+    }
 
     // Create Midtrans transaction
-    const user = db
-      .prepare("SELECT email, full_name FROM users WHERE id = ?")
-      .get(req.user.id);
+    const user = await dbGet(
+      "SELECT email, full_name FROM users WHERE id = ?",
+      [req.user.id],
+    );
 
     const parameter = {
       transaction_details: {
@@ -960,21 +1064,21 @@ app.post("/api/orders", authMiddleware, async (req, res) => {
     const transaction = await snap.createTransaction(parameter);
 
     // Update order with payment info
-    db.prepare(
+    await dbRun(
       "UPDATE orders SET payment_token = ?, payment_url = ? WHERE id = ?",
-    ).run(transaction.token, transaction.redirect_url, orderId);
+      [transaction.token, transaction.redirect_url, orderId],
+    );
 
-    const order = db.prepare("SELECT * FROM orders WHERE id = ?").get(orderId);
-    const orderItems = db
-      .prepare(
-        `
+    const order = await dbGet("SELECT * FROM orders WHERE id = ?", [orderId]);
+    const orderItems = await dbAll(
+      `
       SELECT oi.*, p.title, p.image_url 
       FROM order_items oi 
       JOIN products p ON oi.product_id = p.id 
       WHERE oi.order_id = ?
     `,
-      )
-      .all(orderId);
+      [orderId],
+    );
 
     res.status(201).json({
       ...order,
@@ -1020,9 +1124,10 @@ app.post("/api/payment/notification", async (req, res) => {
       paymentStatus = "pending";
     }
 
-    db.prepare(
+    await dbRun(
       "UPDATE orders SET payment_status = ?, status = ? WHERE midtrans_order_id = ?",
-    ).run(paymentStatus, orderStatus, orderId);
+      [paymentStatus, orderStatus, orderId],
+    );
 
     res.json({ status: "OK" });
   } catch (error) {
@@ -1034,9 +1139,10 @@ app.post("/api/payment/notification", async (req, res) => {
 // Check payment status
 app.get("/api/orders/:id/payment-status", authMiddleware, async (req, res) => {
   try {
-    const order = db
-      .prepare("SELECT * FROM orders WHERE id = ? AND user_id = ?")
-      .get(req.params.id, req.user.id);
+    const order = await dbGet(
+      "SELECT * FROM orders WHERE id = ? AND user_id = ?",
+      [req.params.id, req.user.id],
+    );
 
     if (!order) {
       return res.status(404).json({ error: "Order not found" });
@@ -1069,44 +1175,48 @@ app.get("/api/orders/:id/payment-status", authMiddleware, async (req, res) => {
 });
 
 // ============ ADMIN - GET ALL ORDERS ============
-app.get("/api/admin/orders", authMiddleware, adminMiddleware, (req, res) => {
-  try {
-    const orders = db
-      .prepare(
+app.get(
+  "/api/admin/orders",
+  authMiddleware,
+  adminMiddleware,
+  async (req, res) => {
+    try {
+      const orders = await dbAll(
         `
       SELECT o.*, u.email, u.full_name 
       FROM orders o 
       JOIN users u ON o.user_id = u.id 
       ORDER BY o.created_at DESC
     `,
-      )
-      .all();
+      );
 
-    const ordersWithItems = orders.map((order) => {
-      const items = db
-        .prepare(
-          `
+      const ordersWithItems = await Promise.all(
+        orders.map(async (order) => {
+          const items = await dbAll(
+            `
         SELECT oi.*, p.title, p.image_url 
         FROM order_items oi 
         JOIN products p ON oi.product_id = p.id 
         WHERE oi.order_id = ?
       `,
-        )
-        .all(order.id);
-      return { ...order, items };
-    });
+            [order.id],
+          );
+          return { ...order, items };
+        }),
+      );
 
-    res.json(ordersWithItems);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
+      res.json(ordersWithItems);
+    } catch (error) {
+      res.status(500).json({ error: error.message });
+    }
+  },
+);
 
 app.put(
   "/api/admin/orders/:id/status",
   authMiddleware,
   adminMiddleware,
-  (req, res) => {
+  async (req, res) => {
     try {
       const { status } = req.body;
       const validStatuses = [
@@ -1121,13 +1231,13 @@ app.put(
         return res.status(400).json({ error: "Invalid status" });
       }
 
-      db.prepare("UPDATE orders SET status = ? WHERE id = ?").run(
+      await dbRun("UPDATE orders SET status = ? WHERE id = ?", [
         status,
         req.params.id,
-      );
-      const order = db
-        .prepare("SELECT * FROM orders WHERE id = ?")
-        .get(req.params.id);
+      ]);
+      const order = await dbGet("SELECT * FROM orders WHERE id = ?", [
+        req.params.id,
+      ]);
       res.json(order);
     } catch (error) {
       res.status(500).json({ error: error.message });
