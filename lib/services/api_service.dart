@@ -4,7 +4,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/product_model.dart';
 
 class ApiService {
-  static const String baseUrl = 'http://192.168.50.19:3000/api';
+  static const String baseUrl = 'http://167.71.124.150:5000/api';
   
   static Future<String?> getToken() async {
     final prefs = await SharedPreferences.getInstance();
